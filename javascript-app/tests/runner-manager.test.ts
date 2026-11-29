@@ -117,6 +117,61 @@ describe("RunnerManager", () => {
     }
   });
 
+  it("journals progress without replay rewrites and reconstructs it after restart", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cua-journal-recovery-"));
+    tempRoots.push(root);
+    const progressWritten = deferred();
+    const finish = deferred();
+    const manager = new RunnerManager({
+      dataRoot: root,
+      executorFactory: () => ({ execute: async (context) => {
+        for (let i = 0; i < 25; i += 1) {
+          await context.emitEvent({ type: "run_progress", level: "ok", message: `Step ${i}` });
+        }
+        progressWritten.resolve();
+        await finish.promise;
+        await context.completeRun({ notes: []});
+      } }),
+    });
+    const snapshots = manager as unknown as { writeSnapshot(path: string, contents: string): Promise<void> };
+    const writeSnapshot = snapshots.writeSnapshot.bind(manager);
+    let replayWrites = 0;
+    const writer = vi.spyOn(snapshots, "writeSnapshot").mockImplementation(async (path, contents) => {
+      if (path.endsWith("replay.json")) replayWrites += 1;
+      await writeSnapshot(path, contents);
+    });
+    try {
+      const started = await manager.startRun({ scenarioId: "fixture-scenario", prompt: "Complete fixture." });
+      await progressWritten.promise;
+      const live = await manager.getRunDetail(started.run.id);
+      expect(live.events).toHaveLength(27);
+      expect(replayWrites).toBe(1);
+      expect((await manager.getReplayBundle(started.run.id)).events).toEqual(live.events);
+
+      const restarted = new RunnerManager({ dataRoot: root });
+      expect(await restarted.getRunDetail(started.run.id)).toEqual(live);
+
+      finish.resolve();
+      const completed = await waitForRunStatus(manager, started.run.id, "completed");
+      expect(replayWrites).toBe(2);
+      expect((await restarted.getRunDetail(started.run.id)).events).toEqual(completed.events);
+    } finally {
+      finish.resolve();
+      await manager.shutdown();
+      writer.mockRestore();
+    }
+  });
+
+  it("ignores an unterminated journal tail while reconstructing progress", async () => {
+    const { dataRoot, manager } = await createManager();
+    const started = await manager.startRun({ scenarioId: "fixture-scenario", prompt: "Complete fixture." });
+    const eventsPath = join(dataRoot, "runs", started.run.id, "events.jsonl");
+    await writeFile(eventsPath, `${await readFile(eventsPath, "utf8")}{"sequence":`);
+    const restarted = new RunnerManager({ dataRoot });
+    expect((await restarted.getRunDetail(started.run.id)).events).toEqual(started.events);
+    await manager.stopRun(started.run.id);
+  });
+
   it("accepts only one simultaneous start", async () => {
     const root = await mkdtemp(join(tmpdir(), "cua-start-race-"));
     tempRoots.push(root);
