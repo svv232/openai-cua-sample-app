@@ -231,7 +231,13 @@ export class RunnerManager {
           statusCode: 409,
         });
       }
-      return replayBundleSchema.parse(stored);
+      const replay = replayBundleSchema.parse(stored);
+      if (replay.run.status !== "running") return replay;
+
+      return replayBundleSchema.parse({
+        ...replay,
+        events: await this.readJournalEvents(runId, replay.events),
+      });
     } catch (error) {
       throw this.wrapMissingRunError(runId, error);
     }
@@ -598,7 +604,10 @@ export class RunnerManager {
       `${JSON.stringify(event)}\n`,
       "utf8",
     );
-    await this.persistContext({ ...context, detail });
+    // Progress is durable once appended to the journal. Rebuilding replay.json
+    // after every append makes total serialization quadratic in event count.
+    // Terminal publication remains a complete atomic checkpoint.
+    if (terminalRun) await this.persistContext({ ...context, detail });
     if (terminalRun) Object.assign(context.detail, detail);
     this.notifySubscribers(context, event);
   }
@@ -619,6 +628,43 @@ export class RunnerManager {
     await mkdir(runDir, { recursive: true });
     await mkdir(this.getRunScreenshotsDirectory(runId), { recursive: true });
     await writeFile(this.getRunEventsPath(runId), "", "utf8");
+  }
+
+  private async readJournalEvents(runId: string, checkpointEvents: RunEvent[]) {
+    let journal: string;
+    try {
+      journal = await readFile(this.getRunEventsPath(runId), "utf8");
+    } catch {
+      // The atomic replay remains a usable last-known-good checkpoint if the
+      // incremental journal is missing or temporarily unreadable.
+      return structuredClone(checkpointEvents);
+    }
+    const lines = journal.split("\n");
+    // Every committed append ends in a newline. Ignore only an unterminated
+    // tail left by a process or filesystem interruption.
+    if (lines.at(-1) !== "") lines.pop();
+
+    const events = structuredClone(checkpointEvents);
+    for (const line of lines) {
+      if (!line) continue;
+      const event = runEventSchema.parse(JSON.parse(line));
+      if (event.runId !== runId) throw new Error(`Journal event belongs to another run: ${event.runId}`);
+      if (event.sequence < events.length) {
+        if (JSON.stringify(event) !== JSON.stringify(events[event.sequence])) {
+          throw new Error(`Journal event ${event.sequence} does not match its replay checkpoint.`);
+        }
+        continue;
+      }
+      if (event.sequence !== events.length) {
+        throw new Error(`Journal sequence gap: expected ${events.length}, received ${event.sequence}.`);
+      }
+      // A terminal event is published only when the matching replay snapshot
+      // commits. If that write was interrupted, the running checkpoint stays
+      // authoritative and the attempted terminal append is not exposed.
+      if (["run_cancelled", "run_completed", "run_failed"].includes(event.type)) break;
+      events.push(event);
+    }
+    return events;
   }
 
   private updateSummaryCounts(detail: RunDetail) {
