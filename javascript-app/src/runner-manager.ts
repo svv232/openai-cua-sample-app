@@ -647,16 +647,21 @@ export class RunnerManager {
     const events = structuredClone(checkpointEvents);
     for (const line of lines) {
       if (!line) continue;
-      const event = runEventSchema.parse(JSON.parse(line));
-      if (event.runId !== runId) throw new Error(`Journal event belongs to another run: ${event.runId}`);
+      let event: RunEvent;
+      try {
+        event = runEventSchema.parse(JSON.parse(line));
+      } catch {
+        throw this.invalidReplayJournalError(runId);
+      }
+      if (event.runId !== runId) throw this.invalidReplayJournalError(runId);
       if (event.sequence < events.length) {
         if (JSON.stringify(event) !== JSON.stringify(events[event.sequence])) {
-          throw new Error(`Journal event ${event.sequence} does not match its replay checkpoint.`);
+          throw this.invalidReplayJournalError(runId);
         }
         continue;
       }
       if (event.sequence !== events.length) {
-        throw new Error(`Journal sequence gap: expected ${events.length}, received ${event.sequence}.`);
+        throw this.invalidReplayJournalError(runId);
       }
       // A terminal event is published only when the matching replay snapshot
       // commits. If that write was interrupted, the running checkpoint stays
@@ -665,6 +670,14 @@ export class RunnerManager {
       events.push(event);
     }
     return events;
+  }
+
+  private invalidReplayJournalError(runId: string) {
+    return new RunnerCoreError(`Replay journal for run ${runId} is invalid.`, {
+      code: "invalid_replay_journal",
+      hint: "The saved event log may be corrupted. Preserve the run files for investigation.",
+      statusCode: 500,
+    });
   }
 
   private updateSummaryCounts(detail: RunDetail) {

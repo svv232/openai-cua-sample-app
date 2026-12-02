@@ -1,6 +1,6 @@
 import { waitForRunStatus } from "./support.js";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -170,6 +170,44 @@ describe("RunnerManager", () => {
     const restarted = new RunnerManager({ dataRoot });
     expect((await restarted.getRunDetail(started.run.id)).events).toEqual(started.events);
     await manager.stopRun(started.run.id);
+  });
+
+  it.each(["not-json", "{\"broken\":true}"])(
+    "reports a malformed complete journal record as corruption, not a missing run: %s",
+    async (record) => {
+      const { dataRoot, manager } = await createManager();
+      try {
+        const started = await manager.startRun({ scenarioId: "fixture-scenario", prompt: "Complete fixture." });
+        const eventsPath = join(dataRoot, "runs", started.run.id, "events.jsonl");
+        await appendFile(eventsPath, `${record}\n`, "utf8");
+
+        await expect(manager.getReplayBundle(started.run.id)).rejects.toMatchObject({
+          code: "invalid_replay_journal",
+          statusCode: 500,
+        });
+      } finally {
+        await manager.shutdown();
+      }
+    },
+  );
+
+  it("reports a journal sequence gap as corruption, not a missing run", async () => {
+    const { dataRoot, manager } = await createManager();
+    try {
+      const started = await manager.startRun({ scenarioId: "fixture-scenario", prompt: "Complete fixture." });
+      const eventsPath = join(dataRoot, "runs", started.run.id, "events.jsonl");
+      const previous = started.events.at(-1)!;
+      const sequence = started.events.length + 1;
+      const gap = { ...previous, id: `${started.run.id}:${sequence}`, sequence };
+      await appendFile(eventsPath, `${JSON.stringify(gap)}\n`, "utf8");
+
+      await expect(manager.getReplayBundle(started.run.id)).rejects.toMatchObject({
+        code: "invalid_replay_journal",
+        statusCode: 500,
+      });
+    } finally {
+      await manager.shutdown();
+    }
   });
 
   it("accepts only one simultaneous start", async () => {
