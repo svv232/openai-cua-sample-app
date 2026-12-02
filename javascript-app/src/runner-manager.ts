@@ -64,6 +64,7 @@ type RunnerManagerOptions = {
 };
 const defaultRunModel = process.env.CUA_DEFAULT_MODEL ?? DEFAULT_MODEL;
 const defaultMaxResponseTurns = 24;
+const retryableRenameCodes = new Set(["EACCES", "EBUSY", "EPERM"]);
 
 function sleep(ms: number) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
@@ -694,9 +695,28 @@ export class RunnerManager {
     const temporaryPath = `${path}.${randomUUID()}.tmp`;
     try {
       await writeFile(temporaryPath, contents, "utf8");
-      await rename(temporaryPath, path);
+      await this.renameSnapshotWithRetry(temporaryPath, path);
     } finally {
       await rm(temporaryPath, { force: true }).catch(() => undefined);
+    }
+  }
+
+  private async renameSnapshot(temporaryPath: string, path: string) {
+    await rename(temporaryPath, path);
+  }
+
+  private async renameSnapshotWithRetry(temporaryPath: string, path: string) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await this.renameSnapshot(temporaryPath, path);
+        return;
+      } catch (error) {
+        const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
+        if (!code || !retryableRenameCodes.has(code) || attempt >= 5) throw error;
+        // Windows can reject replacement briefly while a reader still holds the
+        // old snapshot. Retry only sharing-related errors and keep the rename atomic.
+        await sleep(10 * 2 ** attempt);
+      }
     }
   }
 

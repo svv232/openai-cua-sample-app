@@ -162,6 +162,47 @@ describe("RunnerManager", () => {
     }
   });
 
+  it("retries transient Windows replacement failures before publishing terminal replay", async () => {
+    const { dataRoot } = await createManager();
+    const finish = deferred();
+    const manager = new RunnerManager({ dataRoot, executorFactory: () => ({ execute: async (context) => {
+      await finish.promise;
+      await context.completeRun({ notes: [] });
+    } }) });
+    const snapshotWriter = manager as unknown as {
+      renameSnapshot(temporaryPath: string, path: string): Promise<void>;
+    };
+    const renameSnapshot = snapshotWriter.renameSnapshot.bind(manager);
+    let replayRenames = 0;
+    let injected = false;
+    const writer = vi.spyOn(snapshotWriter, "renameSnapshot").mockImplementation(async (temporaryPath, path) => {
+      if (path.endsWith("replay.json")) {
+        replayRenames += 1;
+        // The first replay rename is the initial running checkpoint. Inject a
+        // single Windows sharing conflict during the later terminal publication.
+        if (replayRenames === 2 && !injected) {
+          injected = true;
+          throw Object.assign(new Error("The process cannot access the file."), { code: "EPERM" });
+        }
+      }
+      await renameSnapshot(temporaryPath, path);
+    });
+    try {
+      const started = await manager.startRun({ scenarioId: "fixture-scenario", prompt: "Complete fixture." });
+      finish.resolve();
+      const completed = await waitForRunStatus(manager, started.run.id, "completed");
+      expect(injected).toBe(true);
+      expect(replayRenames).toBe(3);
+      expect(completed.run.status).toBe("completed");
+      const restarted = new RunnerManager({ dataRoot });
+      expect((await restarted.getReplayBundle(started.run.id)).run.status).toBe("completed");
+    } finally {
+      finish.resolve();
+      await manager.shutdown();
+      writer.mockRestore();
+    }
+  });
+
   it("ignores an unterminated journal tail while reconstructing progress", async () => {
     const { dataRoot, manager } = await createManager();
     const started = await manager.startRun({ scenarioId: "fixture-scenario", prompt: "Complete fixture." });
