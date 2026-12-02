@@ -84,15 +84,22 @@ describe("RunnerManager", () => {
     let begin!: () => void;
     const ready = new Promise<void>((resolve) => { begin = resolve; });
     let finished = false;
+    let executionError: unknown;
     const manager = new RunnerManager({
       dataRoot: root,
       executorFactory: () => ({ execute: async (context) => {
         await ready;
-        for (let i = 0; i < 40; i += 1) {
-          await context.emitEvent({ type: "run_progress", level: "ok", message: `Step ${i}`, detail: "x".repeat(1024) });
+        try {
+          for (let i = 0; i < 40; i += 1) {
+            await context.emitEvent({ type: "run_progress", level: "ok", message: `Step ${i}`, detail: "x".repeat(1024) });
+          }
+          await context.completeRun({ notes: []});
+        } catch (error) {
+          executionError = error;
+          throw error;
+        } finally {
+          finished = true;
         }
-        await context.completeRun({ notes: []});
-        finished = true;
       } }),
     });
     const run = await manager.startRun({ scenarioId: "fixture-scenario", prompt: "Complete fixture." });
@@ -106,6 +113,7 @@ describe("RunnerManager", () => {
         failures.push(error);
       }
     }
+    expect(executionError, "run writer failed while replay was being polled").toBeUndefined();
     await waitForRunStatus(manager, run.run.id, "completed");
     await manager.shutdown();
     expect(failures).toEqual([]);
